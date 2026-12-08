@@ -12,6 +12,11 @@
 
 End-to-end instructions for exporting and serving **Amazon-FMR/Ergo** (`1.1T` total / `55B` active MXFP4 MoE, 64 layers, 1M context) with **TP8-Attention + EP8-MoE (`--expert-parallel`)**, **lossless MXFP4 CSF scale compression**, **Ergo-dspark MXFP8/FP8 speculative decoding**, and **FP8 ring prefill DMA (`B12X_PCIE_DMA_FP8=ring`)** on **8× 96 GB Blackwell PCIe GPUs** using **NVIDIA FLARE**.
 
+> **Skip the 5-hour export — download the prepared SM120 core directly:**
+>
+> - **Prepared FLARE package**: [mitomtuna/Ergo-MXFP4-FLARE](https://huggingface.co/mitomtuna/Ergo-MXFP4-FLARE) (`~566 GiB`, 554 files, SM120 TP8-Attn + EP8-MoE + CSF + `fp8_ring` + DSpark, signed with `local-development` publisher)
+> - Download with `hf download mitomtuna/Ergo-MXFP4-FLARE --local-dir ./ergo-flare`, build the Rust `flare` binary from `NVIDIA/hyperflare-inference @ cc0a49d2` (~45s), and jump straight to [Step 5 — Serve with `flare run`](#step-5--serve-with-flare-run).
+
 ---
 
 ## Measured performance (8× RTX PRO 6000 Blackwell, PCIe Gen5 x16)
