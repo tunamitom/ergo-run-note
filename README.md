@@ -15,7 +15,7 @@ End-to-end instructions for exporting and serving **Amazon-FMR/Ergo** (`1.1T` to
 > **Skip the ~5-hour export — download the prepared SM120 core directly:**
 >
 > - **Prepared FLARE package**: [mitomtuna/Ergo-MXFP4-FLARE](https://huggingface.co/mitomtuna/Ergo-MXFP4-FLARE) (`~548 GiB`, 554 files, SM120 TP8-Attn + EP8-MoE + CSF + MXFP8-Proj + `fp8_ring` + 8k chunk + DSpark, `107` graphs/rank, signed with `local-development` publisher)
-> - Download with `hf download mitomtuna/Ergo-MXFP4-FLARE --local-dir ./ergo-flare`, build the Rust `flare` binary from `NVIDIA/hyperflare-inference @ 60f01cb2` (~45s), and jump straight to [Step 5 — Serve with `flare run`](#step-5--serve-with-flare-run).
+> - Download with `hf download mitomtuna/Ergo-MXFP4-FLARE --local-dir ./ergo-flare`, build the Rust `flare` CLI binary (`flare-cli/Cargo.toml`, ~60s — recommended from [NVIDIA/hyperflare-inference#923](https://github.com/NVIDIA/hyperflare-inference/pull/923) for `TaggedJson` tool-call repair/fallback + `strict: true` schema support), and jump straight to [Step 5 — Serve with `flare run`](#step-5--serve-with-flare-run).
 
 ---
 
@@ -68,7 +68,7 @@ Every piece must match — mixing an older `flare` runtime binary or letting `uv
 
 | Component | Repository | Branch / Commit | Why it matters |
 |---|---|---|---|
-| **FLARE + Ignition** | `NVIDIA/hyperflare-inference` | `main` @ `60f01cb2` | `#849` pool compaction + ELF64 CUDA stack sizing, `#851` prefill tail chaining & telemetry coalescing, `#726`/`#772` overlapped zero-copy weight load, MTP-only default |
+| **FLARE + Ignition** | `NVIDIA/hyperflare-inference` ([PR #923](https://github.com/NVIDIA/hyperflare-inference/pull/923)) | `60f01cb2` (or `tunamitom/flare-local-inference` `pr/tagged-json-strict-and-repair` for serving) | `#849` pool compaction + ELF64 CUDA stack sizing, `#851` prefill tail chaining & telemetry coalescing, `#726`/`#772` overlapped zero-copy weight load, MTP-only default; **PR #923** adds `TaggedJson` `strict: true` tool grammar + non-strict brace/control-char repair & non-fatal fallback |
 | **FlashInfer (`b12x`)** | `tunamitom/flashinfer` ([PR #210](https://github.com/local-inference-lab/flashinfer/pull/210)) | `pr/ergo-mxfp4-relu2-opt` @ `e8c4a3b14` | Based on `36048656e` (`#239` `tp8_island2_rsag` AllReduce, `#232` narrow-M MXFP8, `#259` 64-bit paged split attn) + MXFP4 CSF for `relu2`, materialized 2-phase `W4A8_MX` `relu2` routes, DSpark verify (`T=9..72`) tuning |
 | **Recipes** | `tunamitom/hyperflare-recipes` ([PR #138](https://github.com/local-inference-lab/hyperflare-recipes/pull/138)) | `pr/ergo-perf-and-ep` @ `5ec1fa9` | Based on `e7b4549` (`#137` incremental DSpark `fc`, `#147` `codec_layout`) + `--expert-parallel`, `--expert-scale-compression csf`, `--mxfp8-projections`, pipelined `MoE ∥ DMA`, DSpark quant, `#849` `CoreStorage` fix |
 | **Target Weights** | `Amazon-FMR/Ergo` | `5700ec7df58ec686f71aff5705e640c03aa530f9` | 65 safetensors shards (`583.10 GiB`, 77 files) |
@@ -147,9 +147,12 @@ assert "ergo-build/hyperflare-recipes" in hyperflare_recipes.__file__
 print("ALL 3 REPOS VERIFIED!")
 PY
 
-# 5. Build the matching Rust `flare` serving binary (~45-60s)
-cargo build --release --manifest-path ~/ergo-build/hyperflare-inference/flare/Cargo.toml
-ls -lh ~/ergo-build/hyperflare-inference/flare/target/release/flare
+# 5. Build the matching Rust `flare` CLI binary (~60s)
+#    (For agentic tool calling on Ergo, build from PR #923 branch
+#     `tunamitom/flare-local-inference` `pr/tagged-json-strict-and-repair`
+#     to get TaggedJson brace/control-char repair, non-fatal fallback, and `strict: true` tool grammar.)
+cargo build --release --manifest-path ~/ergo-build/hyperflare-inference/flare-cli/Cargo.toml
+ls -lh ~/ergo-build/hyperflare-inference/flare-cli/target/release/flare
 ```
 
 ---
@@ -262,7 +265,7 @@ First extract your local-development publisher fingerprint from `publisher.json`
 
 ```bash
 export PKG_DIR=/core/ergo-tp8-ep8-csf-mxfp8-8k
-export FLARE_BIN=~/ergo-build/hyperflare-inference/flare/target/release/flare
+export FLARE_BIN=~/ergo-build/hyperflare-inference/flare-cli/target/release/flare
 
 KEY_FP="$(python3 - "$PKG_DIR/publisher.json" <<'PY'
 import hashlib, json, sys
@@ -324,7 +327,7 @@ curl -s http://127.0.0.1:8001/v1/chat/completions \
 
 1. **`Ergo-dspark` missing**: Must be downloaded separately from `Amazon-FMR/Ergo-dspark` and placed/symlinked at `<MODEL_DIR>/dspark`.
 2. **`uv sync` clobbered PR #210**: Always verify `flashinfer.__file__`, `hyperflare_recipes.__file__`, and `ignition.__file__` point to your 3 checked-out PR repos before exporting.
-3. **Stale `flare` binary**: Build `flare` from `NVIDIA/hyperflare-inference @ 60f01cb2` (older binaries cannot load cores exported with `#849` pool compaction / ELF64 stack metadata).
+3. **Stale `flare` binary or `invalid tagged JSON tool call` crashes**: Build `flare` with `cargo build --release --manifest-path flare-cli/Cargo.toml` (not `flare/Cargo.toml`, which builds only `libflare.rlib`). Use `NVIDIA/hyperflare-inference @ 60f01cb2` or newer (older binaries cannot load `#849` pool-compacted cores), and include [NVIDIA/hyperflare-inference#923](https://github.com/NVIDIA/hyperflare-inference/pull/923) for long-context agentic tool-calling resilience + `strict: true` tool schema support.
 4. **Setting `B12X_PCIE_DMA_FP8=ring` at serve time**: Has no effect at serve time — it **must** be set during `ignition export`.
 5. **Passing `--draft-head-quantization mxfp8`**: Unnecessary on Ergo — omitting it shares the already-resident BF16 `weights.head` (`+264 MiB/GPU` saved, exact BF16 draft logits, faster C=16 draft).
 6. **`Too many open files (os error 24)` at end of export**: Raise `ulimit -n 1048576` (`>= 65536`) and `memlock=unlimited` before running `ignition export`.
