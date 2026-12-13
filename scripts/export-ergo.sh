@@ -1,19 +1,21 @@
 #!/usr/bin/env bash
-# export-ergo.sh — Reproducible TP8-Attn + EP8-MoE + CSF + MXFP8-Proj + 8k + DSpark FLARE export for Amazon-FMR/Ergo.
+# export-ergo.sh — Reproducible TP8-Attn + EP8-MoE + native/CSF + MXFP8-Proj + 8k + DSpark FLARE export for Amazon-FMR/Ergo.
 #
 # Env overrides:
 #   MODEL_DIR=/opt/models/ergo                  (must contain dspark/ symlink or dir from Amazon-FMR/Ergo-dspark)
 #   IGNITION_BIN=$HOME/ergo-build/venv/bin/ignition
 #   FLARE_CONFIG=$HOME/.config/flare/config.toml
-#   OUT_DIR=/core/ergo-tp8-ep8-csf-mxfp8-8k
+#   OUT_DIR=/core/ergo-tp8-ep8-native-mxfp8-8k-ring
 #   GPU_LIST=0,1,2,3,4,5,6,7
 #   B12X_PCIE_DMA_FP8=ring                      (0 = lossless BF16; ring = 0.50x FP8 ring; mx_a2a = 0.50x MXFP8 a2a)
 #   EXPERT_PARALLEL=1                           (1 = TP8-Attn + EP8-MoE; 0 = Pure-TP8)
 #   MXFP8_PROJECTIONS=1                         (1 = quantize BF16 qkv/o/shared/dense-MLP to MXFP8; 0 = BF16)
-#   SCALE_COMPRESSION=csf                       (csf | native)
+#   SCALE_COMPRESSION=native                    (native = max lossless speed; csf = max GPU KV capacity)
 #   WITH_DSPARK=1                               (1 = include Ergo-dspark; 0 = --no-mtp)
 #   MTP_ONLY=1                                  (1 = MTP-only default; 0 = --include-no-mtp)
 #   MAX_CONCURRENCY=32
+#   SPEC_GRAPH_BUDGET=96                        (optional; 96 gives finer C=16/C=32 buckets -> 144 graphs/rank)
+#   SPEC_TOKEN_CAP=192                          (optional; 192 enables >3 drafts/req at C=32 with MTP_VERIF_BUDGET=192)
 #   PREFILL_CHUNK_SIZE=8192
 #   AUTOTUNE_EFFORT=default                     (default | audit | off)
 #   LOCK_GPU_CLOCKS=1
@@ -29,18 +31,20 @@ GPU_LIST="${GPU_LIST:-0,1,2,3,4,5,6,7}"
 EXPERT_PARALLEL="${EXPERT_PARALLEL:-1}"
 MXFP8_PROJECTIONS="${MXFP8_PROJECTIONS:-1}"
 B12X_PCIE_DMA_FP8="${B12X_PCIE_DMA_FP8:-ring}"
-SCALE_COMPRESSION="${SCALE_COMPRESSION:-csf}"
+SCALE_COMPRESSION="${SCALE_COMPRESSION:-native}"
 WITH_DSPARK="${WITH_DSPARK:-1}"
 MTP_ONLY="${MTP_ONLY:-1}"
 DRAFT_BODY_QUANT="${DRAFT_BODY_QUANT:-mxfp8}"
 DRAFT_HEAD_QUANT="${DRAFT_HEAD_QUANT:-}"        # empty = share exact BF16 weights.head (+264 MiB/GPU, faster C=16)
 MARKOV_HEAD_QUANT="${MARKOV_HEAD_QUANT:-fp8}"
 MAX_CONCURRENCY="${MAX_CONCURRENCY:-32}"
+SPEC_GRAPH_BUDGET="${SPEC_GRAPH_BUDGET:-96}"
+SPEC_TOKEN_CAP="${SPEC_TOKEN_CAP:-192}"
 PREFILL_CHUNK_SIZE="${PREFILL_CHUNK_SIZE:-8192}"
 AUTOTUNE_EFFORT="${AUTOTUNE_EFFORT:-default}"
 LOCK_GPU_CLOCKS="${LOCK_GPU_CLOCKS:-1}"
 COMPILE_WORKERS="${COMPILE_WORKERS:-32}"
-OUT_DIR="${OUT_DIR:-/core/ergo-tp8-ep8-csf-mxfp8-8k-${B12X_PCIE_DMA_FP8}}"
+OUT_DIR="${OUT_DIR:-/core/ergo-tp8-ep8-${SCALE_COMPRESSION}-mxfp8-8k-${B12X_PCIE_DMA_FP8}}"
 
 [ -x "$IGNITION_BIN" ] || { echo "FATAL: ignition missing at $IGNITION_BIN" >&2; exit 1; }
 [ -f "$MODEL_DIR/config.json" ] || { echo "FATAL: $MODEL_DIR/config.json missing" >&2; exit 1; }
@@ -79,9 +83,11 @@ else
 fi
 [ "$EXPERT_PARALLEL" = "1" ] && EXTRA_ARGS+=(--expert-parallel)
 [ "$MXFP8_PROJECTIONS" = "1" ] && EXTRA_ARGS+=(--mxfp8-projections)
+[ -n "$SPEC_GRAPH_BUDGET" ] && EXTRA_ARGS+=(--speculative-graph-budget "$SPEC_GRAPH_BUDGET")
+[ -n "$SPEC_TOKEN_CAP" ] && EXTRA_ARGS+=(--speculative-token-capacity "$SPEC_TOKEN_CAP")
 [ "$LOCK_GPU_CLOCKS" = "1" ] && EXTRA_ARGS+=(--lock-gpu-clocks)
 
-echo "Exporting Ergo: GPUs=$GPU_LIST EP=$EXPERT_PARALLEL MXFP8_PROJ=$MXFP8_PROJECTIONS CHUNK=$PREFILL_CHUNK_SIZE CSF=$SCALE_COMPRESSION DMA_FP8=$B12X_PCIE_DMA_FP8 C=$MAX_CONCURRENCY"
+echo "Exporting Ergo: GPUs=$GPU_LIST EP=$EXPERT_PARALLEL MXFP8_PROJ=$MXFP8_PROJECTIONS CHUNK=$PREFILL_CHUNK_SIZE SCALE=$SCALE_COMPRESSION DMA_FP8=$B12X_PCIE_DMA_FP8 C=$MAX_CONCURRENCY BUDGET=${SPEC_GRAPH_BUDGET:-default} CAP=${SPEC_TOKEN_CAP:-default}"
 
 "$IGNITION_BIN" export "$MODEL_DIR" \
   --config "$FLARE_CONFIG" \
