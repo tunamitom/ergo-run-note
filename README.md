@@ -7,15 +7,17 @@
 > and Amazon's [Amazon-FMR/Ergo](https://huggingface.co/Amazon-FMR/Ergo) +
 > [Amazon-FMR/Ergo-dspark](https://huggingface.co/Amazon-FMR/Ergo-dspark) checkpoints.
 > The optimizations used here are submitted upstream in
-> [flashinfer#210](https://github.com/local-inference-lab/flashinfer/pull/210) and
-> [hyperflare-recipes#138](https://github.com/local-inference-lab/hyperflare-recipes/pull/138).
+> [flashinfer#210](https://github.com/local-inference-lab/flashinfer/pull/210),
+> [hyperflare-recipes#138](https://github.com/local-inference-lab/hyperflare-recipes/pull/138),
+> [hyperflare-recipes#370](https://github.com/local-inference-lab/hyperflare-recipes/pull/370), and
+> [hyperflare-inference#923](https://github.com/NVIDIA/hyperflare-inference/pull/923).
 
-End-to-end instructions for exporting and serving **Amazon-FMR/Ergo** (`1.1T` total / `55B` active MXFP4 MoE, 64 layers, 1M context) with **TP8-Attention + EP8-MoE (`--expert-parallel`)**, **lossless MXFP4 CSF scale compression**, **MXFP8 dense projections (`--mxfp8-projections`)**, **8k prefill chunking (`--prefill-chunk-size 8192`)**, **Ergo-dspark MXFP8/FP8 speculative decoding** (with shared BF16 draft head), and **FP8 ring prefill DMA (`B12X_PCIE_DMA_FP8=ring`)** on **8× 96 GB Blackwell PCIe GPUs** using **NVIDIA FLARE**.
+End-to-end instructions for exporting and serving **Amazon-FMR/Ergo** (`1.1T` total / `55B` active MXFP4 MoE, 64 layers, 1M context) with **TP8-Attention + EP8-MoE (`--expert-parallel`)**, **lossless MXFP4 CSF scale compression**, **MXFP8 dense projections (`--mxfp8-projections`)**, **8k prefill chunking (`--prefill-chunk-size 8192`)**, **Ergo-dspark MXFP8/FP8 speculative decoding** (with shared BF16 draft head and **per-layer scaled FP8 E4M3 draft KV cache**), and **FP8 ring prefill DMA (`B12X_PCIE_DMA_FP8=ring`)** on **8× 96 GB Blackwell PCIe GPUs** using **NVIDIA FLARE** at up to **`C=32` concurrency**.
 
 > **Skip the ~5-hour export — download the prepared SM120 core directly:**
 >
-> - **Prepared FLARE package**: [mitomtuna/Ergo-MXFP4-FLARE](https://huggingface.co/mitomtuna/Ergo-MXFP4-FLARE) (`~548 GiB`, 554 files, SM120 TP8-Attn + EP8-MoE + CSF + MXFP8-Proj + `fp8_ring` + 8k chunk + DSpark, `107` graphs/rank, signed with `local-development` publisher)
-> - Download with `hf download mitomtuna/Ergo-MXFP4-FLARE --local-dir ./ergo-flare`, build the Rust `flare` CLI binary (`flare-cli/Cargo.toml`, ~60s — recommended from [NVIDIA/hyperflare-inference#923](https://github.com/NVIDIA/hyperflare-inference/pull/923) for `TaggedJson` tool-call repair/fallback + `strict: true` schema support), and jump straight to [Step 5 — Serve with `flare run`](#step-5--serve-with-flare-run).
+> - **Prepared FLARE package**: [mitomtuna/Ergo-MXFP4-FLARE](https://huggingface.co/mitomtuna/Ergo-MXFP4-FLARE) (`~548 GiB`, 554 files, SM120 TP8-Attn + EP8-MoE + CSF + MXFP8-Proj + `fp8_ring` + 8k chunk + DSpark w/ scaled FP8 draft KV, **`C=32`**, `112` graphs/rank, signed with `local-development` publisher)
+> - Download with `hf download mitomtuna/Ergo-MXFP4-FLARE --local-dir ./ergo-flare`, build the Rust `flare` CLI binary (`flare-cli/Cargo.toml`, ~60s — from `NVIDIA/hyperflare-inference` `v0.7.4` / `1204b6d1` + [PR #923](https://github.com/NVIDIA/hyperflare-inference/pull/923) for `TaggedJson` tool-call repair/fallback + `strict: true` schema support), and jump straight to [Step 5 — Serve with `flare run`](#step-5--serve-with-flare-run).
 
 ---
 
@@ -23,27 +25,26 @@ End-to-end instructions for exporting and serving **Amazon-FMR/Ergo** (`1.1T` to
 
 ![Ergo MXFP4 Inference Benchmark on FLARE](docs/bench-ergo-mxfp4.png)
 
-Measured live with `llm-decode-bench v0.9.2` (`C=1..16`, `0 / 64k / 128k` context, 30s/cell, `MTP_DRAFT_TOKENS=8`, `MTP_VERIF_BUDGET=128`, `MTP_ADAPTIVE_ALPHA=1.0`, `--lossless-kv-compression off`, `1,048,576` max context) across three generations on the same 8 GPUs:
+Measured live with `llm-decode-bench v0.9.2` (`C=1..32`, `0 / 64k / 128k` context, 30s/cell, `MTP_DRAFT_TOKENS=8`, `MTP_VERIF_BUDGET=128`, `MTP_ADAPTIVE_ALPHA=1.0`, `--lossless-kv-compression off`, `1,048,576` max context) across four generations on the same 8 GPUs:
 
-| Metric | Pure-TP8 + CSF | Dec 3: EP8 + CSF + `fp8_ring` (4k, `cc0a49d2`) | **Dec 9: EP8 + CSF + MXFP8-Proj + `fp8_ring` (8k, `60f01cb2`)** | vs Dec 3 | vs Pure-TP8 |
-|---|---:|---:|---:|---:|---:|
-| **GPU KV Cache Pool** | `143.1 GiB` (`2,867,200` tok) | `155.1 GiB` (`3,104,768` tok) | **`177.9 GiB` (`3,563,520` tok)** | **+14.8% (+459k)** | **+24.3% (+696k)** |
-| **Cold Prefill 32k** (client / server) | `2,450 / 2,456 tok/s` (`13.37s`) | `7,598 / 7,668 tok/s` (`4.31s`) | **`8,584 / 8,667 tok/s` (`3.82s`)** | **+13.0%** | **3.50×** |
-| **Cold Prefill 64k** (client / server) | `2,505 / 2,513 tok/s` (`26.16s`) | `7,299 / 7,367 tok/s` (`8.98s`) | **`8,286 / 8,366 tok/s` (`7.91s`)** | **+13.5%** | **3.31×** |
-| **Cold Prefill 128k** (client / server) | `2,421 / 2,433 tok/s` (`54.13s`) | `6,720 / 6,814 tok/s` (`19.50s`) | **`7,646 / 7,747 tok/s` (`17.14s`)** | **+13.8%** | **3.16×** |
-| **Decode `C=1` (`0 / 64k / 128k`)** | `118.4 / 116.5 / 117.1 tok/s` | `130.3 / 117.4 / 119.2 tok/s` | **`143.1 / 143.0 / 134.7 tok/s`** | **+9.8% / +21.8% / +13.1%** | **+20.9% / +22.7% / +15.0%** |
-| **Decode `C=4` (`0 / 64k / 128k`)** | `243.4 / 242.9 / 246.8 tok/s` | `277.2 / 270.8 / 266.4 tok/s` | **`296.8 / 277.1 / 271.5 tok/s`** | **+7.1% / +2.3% / +1.9%** | **+21.9% / +14.1% / +10.0%** |
-| **Decode `C=8` (`0 / 64k / 128k`)** | `318.5 / 316.5 / 312.8 tok/s` | `392.6 / 385.5 / 374.1 tok/s` | **`439.7 / 432.6 / 421.6 tok/s`** | **+12.0% / +12.2% / +12.7%** | **+38.1% / +36.7% / +34.8%** |
-| **Decode `C=16` (`0 / 64k / 128k`)** | `433.0 / 435.3 / 422.6 tok/s` | `569.6 / 534.7 / 519.7 tok/s` | **`645.6 / 592.4 / 574.2 tok/s`** | **+13.3% / +10.8% / +10.5%** | **+49.1% / +36.1% / +35.9%** |
+| Metric | Pure-TP8 + CSF | Dec 3: EP8 + CSF + `fp8_ring` (4k, `C=16`) | Dec 9: + MXFP8-Proj (8k, `C=16`) | **Dec 13: + Scaled FP8 Draft KV (`#370`, `C=32`, `v0.7.4`)** | vs Dec 9 | vs Pure-TP8 |
+|---|---:|---:|---:|---:|---:|---:|
+| **GPU KV Cache Pool** | `143.1 GiB` (`2,867,200` tok) | `155.1 GiB` (`3,104,768` tok) | `177.9 GiB` (`3,563,520` tok) | **`171.7 GiB` (`4,243,456` tok)** | **+19.1% (+680k)** | **+48.0% (+1.38M)** |
+| **Cold Prefill 32k** (client / server) | `2,450 / 2,456 tok/s` (`13.37s`) | `7,598 / 7,668 tok/s` (`4.31s`) | `8,584 / 8,667 tok/s` (`3.82s`) | **`8,502 / 8,602 tok/s` (`3.85s`)** | `-1.0%` | **3.47×** |
+| **Cold Prefill 64k** (client / server) | `2,505 / 2,513 tok/s` (`26.16s`) | `7,299 / 7,367 tok/s` (`8.98s`) | `8,286 / 8,366 tok/s` (`7.91s`) | **`7,659 / 7,729 tok/s` (`8.56s`)** | `-7.6%` | **3.06×** |
+| **Cold Prefill 128k** (client / server) | `2,421 / 2,433 tok/s` (`54.13s`) | `6,720 / 6,814 tok/s` (`19.50s`) | `7,646 / 7,747 tok/s` (`17.14s`) | **`7,566 / 7,663 tok/s` (`17.32s`)** | `-1.0%` | **3.13×** |
+| **Decode `C=1` (`0 / 64k / 128k`)** | `118.4 / 116.5 / 117.1 tok/s` | `130.3 / 117.4 / 119.2 tok/s` | `143.1 / 143.0 / 134.7 tok/s` | **`134.9 / 125.6 / 129.5 tok/s`** | — | **+13.9% / +7.8% / +10.6%** |
+| **Decode `C=8` (`0 / 64k / 128k`)** | `318.5 / 316.5 / 312.8 tok/s` | `392.6 / 385.5 / 374.1 tok/s` | `439.7 / 432.6 / 421.6 tok/s` | **`429.6 / 437.6 / 423.6 tok/s`** | `-2.3% / +1.2% / +0.5%` | **+34.9% / +38.3% / +35.4%** |
+| **Decode `C=16` (`0 / 64k / 128k`)** | `433.0 / 435.3 / 422.6 tok/s` | `569.6 / 534.7 / 519.7 tok/s` | `645.6 / 592.4 / 574.2 tok/s` | **`627.8 / 598.1 / 593.5 tok/s`** | `-2.8% / +1.0% / +3.4%` | **+45.0% / +37.4% / +40.4%** |
+| **Decode `C=32` (`0 / 64k / 128k`)** | *n/a (`C=16`)* | *n/a (`C=16`)* | *n/a (`C=16`)* | **`898.9 / 839.0 / ø tok/s`** | **+39.2% / +41.6% peak** | **2.08× peak** |
 
-### What drove the Dec 9 jump (+10–22% decode, +13–14% prefill, +459k KV tokens)
+> `ø` at `C=32, 128k`: capacity-limited (`32 × (128k + 8k) = 4.46M > 4.24M` GPU KV pool). On structured code generation (1,024-token Red-Black Tree), the Dec 13 `C=32` serve hits **`173.0 tok/s`**, **`80.0%` depth-1 draft acceptance** (`3.29 tok/round`), `0` errors.
 
-- **FLARE `60f01cb2`**: `#849` flat 1D strip-packing pool compaction + ELF64 CUDA stack sizing (`160 B` vs `1024 B` default) + `#851` prefill tail chaining & DtoH telemetry coalescing + MTP-only default (`107` graphs/rank vs `172`, `548 GiB` vs `567 GiB` package).
-- **FlashInfer `#239`**: topology-aware `tp8_island2_rsag` / `tp8_island2_oneshot` decode AllReduce (`1.53–1.75×` faster across 2-switch PCIe Gen5 islands, saving `~1.0–14.0 ms/rd` across `C=1..16`).
-- **Recipe upgrades (`hyperflare-recipes#138` + `#137`)**:
-  - `--mxfp8-projections`: load-time MXFP8 (`UE8M0` K32) quantization of BF16 `qkv`, `o_proj`, `shared_expert`, and layer-0 dense MLP (`+2.2 GiB/rank` KV headroom, `1.36–2.09×` faster dense prefill GEMMs; 64-layer real-weight fidelity vs BF16: `Logit cos = 0.997596`, `KL_mean = 0.006631`, `KL_max = 0.0609`, `Top-1 = 96.48%`, `Top-5 = 100.00%`, `ΔPPL = -0.0709`).
-  - `--prefill-chunk-size 8192`: doubles the chunk window (hiding 3 of 4 2048-tok EP8 DMA windows behind compute) while upstream `#137` incremental DSpark `fc` keeps scratch tiny.
-  - Shared BF16 draft head (dropping redundant `--draft-head-quantization mxfp8`): reuses already-resident `weights.head`, saving `+264 MiB/rank` (`+2.1 GiB` total), giving exact BF16 draft logits, and running `1.7×` faster at `C=16`.
+### What drove the Dec 13 upgrade (`C=32`, +680k KV tokens, +39–42% peak decode)
+
+- **FP8 E4M3 DSpark draft KV cache with per-layer static V scaling ([hyperflare-recipes#370](https://github.com/local-inference-lab/hyperflare-recipes/pull/370))**: Cuts per-page KV footprint from `53.6 KiB` to `43.5 KiB` (`-18.9%`), unlocking **`4,243,456` GPU KV tokens** (`33,152` pages, `3,253` shared snapshot slots) **+680k tokens (+19.1%)** over Dec 9 while doubling `MAX_CONCURRENCY` from `16` to **`32`** (`898.9 tok/s` at `0k`, `839.0 tok/s` at `64k`). Crucial real-weight detail: `Amazon-FMR/Ergo-dspark`'s `v_proj` weights have RMS `2.99 → 23.93` (producing draft `V` activations up to `±80,000`), which clips `78–98%` of `V` to `±448` under unscaled FP8; per-layer power-of-2 static `v_scale`/`v_descale` (`[128, 256, 256, 1024, 2048]`) drops clipping to **`0.00%`** (`cos = 0.9927`, live depth-1 acceptance **`80.0%`**).
+- **FLARE `v0.7.4` (`1204b6d1`) + [PR #923](https://github.com/NVIDIA/hyperflare-inference/pull/923)**: Adds `#979` offload-aware GDSF VRAM eviction, `#963` gated background D2H quantum + ancestor-safe queue retry promotion, `#958` shutdown drain disk-row preservation, `#744` Orbit blob dedup, plus PR `#923` `TaggedJson` `strict: true` tool grammar and non-strict JSON repair/fallback.
+- **Earlier Dec 9 foundations (retained)**: FLARE `#849` pool compaction + ELF64 CUDA stack sizing, `#851` prefill tail chaining, FlashInfer `#239` `tp8_island2_rsag` decode AllReduce + `#437` `_FusedMoeState.__b12x_dependencies__`, `--mxfp8-projections` (`Logit cos = 0.997596`, `KL_mean = 0.006631`, `Top-1 = 96.48%`, `Top-5 = 100.00%`), `--prefill-chunk-size 8192`, and shared BF16 draft head (`+2.1 GiB` saved).
 
 Live long-context & reasoning quality checks (measured on the Dec 3 `EP8 + CSF + fp8_ring` serve):
 
@@ -55,7 +56,7 @@ Live long-context & reasoning quality checks (measured on the Dec 3 `EP8 + CSF +
 
 ## Requirements
 
-- **GPUs**: 8× SM120 Blackwell GPUs with ≥ 96 GiB VRAM each (tested on 8× RTX PRO 6000 Blackwell on PCIe Gen5 x16; resident footprint at serve is `71.87–71.94 GiB/GPU`, leaving `22.24–22.31 GiB/GPU` = `177.9 GiB` for KV cache)
+- **GPUs**: 8× SM120 Blackwell GPUs with ≥ 96 GiB VRAM each (tested on 8× RTX PRO 6000 Blackwell on PCIe Gen5 x16; resident fixed footprint at `C=32` is `71.07–71.08 GiB/GPU`, leaving `171.7 GiB` = `4,243,456` tokens for GPU KV cache)
 - **Host RAM**: ≥ 256 GiB recommended for export + host prefix cache (tested with 128 GiB host prefix cache)
 - **Disk**: **~1.3 TB** fast NVMe free during export (`~583 GiB` source checkpoint + `~6.5 GiB` drafter + `~548 GiB` exported FLARE core + `~10–15 GiB` kernel/forward caches)
 - **Software**: Linux x86_64, CUDA 13.2 driver/toolkit, Python 3.12, [`uv`](https://docs.astral.sh/uv/), Rust toolchain `>= 1.88` (for building the `flare` binary and `flare-heliopause`)
@@ -68,13 +69,14 @@ Every piece must match — mixing an older `flare` runtime binary or letting `uv
 
 | Component | Repository | Branch / Commit | Why it matters |
 |---|---|---|---|
-| **FLARE + Ignition** | `NVIDIA/hyperflare-inference` ([PR #923](https://github.com/NVIDIA/hyperflare-inference/pull/923)) | `60f01cb2` (or `tunamitom/flare-local-inference` `pr/tagged-json-strict-and-repair` for serving) | `#849` pool compaction + ELF64 CUDA stack sizing, `#851` prefill tail chaining & telemetry coalescing, `#726`/`#772` overlapped zero-copy weight load, MTP-only default; **PR #923** adds `TaggedJson` `strict: true` tool grammar + non-strict brace/control-char repair & non-fatal fallback |
-| **FlashInfer (`b12x`)** | `tunamitom/flashinfer` ([PR #210](https://github.com/local-inference-lab/flashinfer/pull/210)) | `pr/ergo-mxfp4-relu2-opt` @ `e8c4a3b14` | Based on `36048656e` (`#239` `tp8_island2_rsag` AllReduce, `#232` narrow-M MXFP8, `#259` 64-bit paged split attn) + MXFP4 CSF for `relu2`, materialized 2-phase `W4A8_MX` `relu2` routes, DSpark verify (`T=9..72`) tuning |
-| **Recipes** | `tunamitom/hyperflare-recipes` ([PR #138](https://github.com/local-inference-lab/hyperflare-recipes/pull/138)) | `pr/ergo-perf-and-ep` @ `5ec1fa9` | Based on `e7b4549` (`#137` incremental DSpark `fc`, `#147` `codec_layout`) + `--expert-parallel`, `--expert-scale-compression csf`, `--mxfp8-projections`, pipelined `MoE ∥ DMA`, DSpark quant, `#849` `CoreStorage` fix |
+| **FLARE + Ignition** | `NVIDIA/hyperflare-inference` ([PR #923](https://github.com/NVIDIA/hyperflare-inference/pull/923)) | `v0.7.4` (`1204b6d1`) + `tunamitom/flare-local-inference` `pr/tagged-json-strict-and-repair` | `#979` GDSF VRAM eviction, `#963` gated D2H quantum, `#849` pool compaction + ELF64 CUDA stack sizing, `#851` prefill tail chaining, MTP-only default; **PR #923** adds `TaggedJson` `strict: true` tool grammar + non-strict brace/control-char repair & non-fatal fallback |
+| **FlashInfer (`b12x`)** | `tunamitom/flashinfer` ([PR #210](https://github.com/local-inference-lab/flashinfer/pull/210)) | `pr/ergo-mxfp4-relu2-opt` @ `3419181be` | Rebased on `main` (incl. `#437` `_FusedMoeState.__b12x_dependencies__`, `#239` `tp8_island2_rsag` AllReduce, `#232` narrow-M MXFP8, `#259` 64-bit paged split attn) + MXFP4 CSF for `relu2`, materialized 2-phase `W4A8_MX` `relu2` routes, DSpark verify (`T=9..72`) tuning |
+| **Recipes (EP8 + CSF + MXFP8)** | `tunamitom/hyperflare-recipes` ([PR #138](https://github.com/local-inference-lab/hyperflare-recipes/pull/138)) | `pr/ergo-perf-and-ep` @ `dc638d3` | `--expert-parallel`, `--expert-scale-compression csf`, `--mxfp8-projections`, pipelined `MoE ∥ DMA`, DSpark quant |
+| **Recipes (FP8 Draft KV)** | `tunamitom/hyperflare-recipes` ([PR #370](https://github.com/local-inference-lab/hyperflare-recipes/pull/370)) | `pr/ergo-fp8-dspark-kv` @ `ffa7b54` | FP8 E4M3 DSpark draft KV cache with per-layer power-of-2 static `v_scale`/`v_descale` (`+19.1%` KV tokens, enables `C=32` with `0.00%` V clipping) |
 | **Target Weights** | `Amazon-FMR/Ergo` | `5700ec7df58ec686f71aff5705e640c03aa530f9` | 65 safetensors shards (`583.10 GiB`, 77 files) |
 | **Draft Weights** | `Amazon-FMR/Ergo-dspark` | `main` (`model.safetensors` = `6,476,228,114` B, SHA256 `810d1b73...`) | **Separate repo!** Must be placed/symlinked at `<ERGO_MODEL_DIR>/dspark` |
 
-> **Host-specific note.** Our local host additionally carries a small `bf16_gemv` patch (`B12X_TC_GEMV_PRIVATE_FLAGS=1`) for our PCIe switch setup; stock PR #210 (`e8c4a3b14`) works without it.
+> **Host-specific note.** Our local host additionally carries a small `bf16_gemv` patch (`B12X_TC_GEMV_PRIVATE_FLAGS=1`) for our PCIe switch setup; stock PR #210 (`3419181be`) works without it.
 
 ---
 
@@ -115,14 +117,17 @@ ls -lh "$MODEL_DIR/dspark/config.json" "$MODEL_DIR/dspark/model.safetensors"
 mkdir -p ~/ergo-build && cd ~/ergo-build
 
 # 1. Clone exact revisions
-git clone https://github.com/NVIDIA/hyperflare-inference.git
-git -C hyperflare-inference checkout 60f01cb2
+git clone -b pr/tagged-json-strict-and-repair https://github.com/tunamitom/flare-local-inference.git hyperflare-inference
+# (or upstream NVIDIA/hyperflare-inference @ v0.7.4 / 1204b6d1 if you don't need PR #923)
 
 git clone -b pr/ergo-mxfp4-relu2-opt https://github.com/tunamitom/flashinfer.git
-git -C flashinfer checkout e8c4a3b14
+git -C flashinfer checkout 3419181be
 
 git clone -b pr/ergo-perf-and-ep https://github.com/tunamitom/hyperflare-recipes.git
-git -C hyperflare-recipes checkout 5ec1fa9
+git -C hyperflare-recipes checkout dc638d3
+# Cherry-pick PR #370 (scaled FP8 E4M3 DSpark draft KV cache, enables C=32 with 4.24M GPU KV tokens):
+git -C hyperflare-recipes fetch origin pr/ergo-fp8-dspark-kv
+git -C hyperflare-recipes cherry-pick ffa7b54
 
 # 2. Create Python 3.12 venv and install base dependencies (PyTorch 2.14.1+cu132, Triton 3.8, etc.)
 uv venv --python 3.12 ~/ergo-build/venv
@@ -190,7 +195,7 @@ sudo prlimit --pid=$$ --memlock=unlimited --nofile=1048576:1048576 || ulimit -n 
 
 ### Exact export command (**Gotcha #4 — export-time `B12X_PCIE_DMA_FP8=ring`**)
 
-FLARE captures static CUDA graphs at **export time** and replays them in Rust without Python. That means `B12X_PCIE_DMA_FP8=ring` **must be set during `ignition export`**, not at serve time. Note that we omit `--draft-head-quantization` so DSpark shares the already-resident exact BF16 `weights.head` (`+264 MiB/rank` saved, exact BF16 draft logits, faster C=16 draft), and FLARE `60f01cb2` defaults to MTP-only graphs (`107` graphs/rank vs `172`).
+FLARE captures static CUDA graphs at **export time** and replays them in Rust without Python. That means `B12X_PCIE_DMA_FP8=ring` **must be set during `ignition export`**, not at serve time. Note that we omit `--draft-head-quantization` so DSpark shares the already-resident exact BF16 `weights.head` (`+264 MiB/rank` saved, exact BF16 draft logits, faster draft), and FLARE defaults to MTP-only graphs (`112` graphs/rank at `C=32`).
 
 Run detached (`tmux` or `systemd-run`) — a cold first export takes **~4.5–5.5 hours** on 8× RTX PRO 6000:
 
@@ -209,7 +214,7 @@ export B12X_PCIE_DMA_FP8=ring                 # 0.50x wire FP8 ring prefill DMA 
   --mxfp8-projections \
   --draft-body-quantization mxfp8 \
   --markov-head-quantization fp8 \
-  --max-concurrency 16 \
+  --max-concurrency 32 \
   --prefill-chunk-size 8192 \
   --autotune-effort default \
   --compile-workers 32 \
@@ -291,7 +296,7 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
   --trust-store ~/ergo-state/trust.json \
   --dangerously-approve-key "$KEY_FP" \
   --dangerously-accept-publisher local-development \
-  --max-concurrency 16 \
+  --max-concurrency 32 \
   --kv-cache-limit memory \
   --lossless-kv-compression off \
   --prefix-cache-memory 128G \
@@ -327,7 +332,7 @@ curl -s http://127.0.0.1:8001/v1/chat/completions \
 
 1. **`Ergo-dspark` missing**: Must be downloaded separately from `Amazon-FMR/Ergo-dspark` and placed/symlinked at `<MODEL_DIR>/dspark`.
 2. **`uv sync` clobbered PR #210**: Always verify `flashinfer.__file__`, `hyperflare_recipes.__file__`, and `ignition.__file__` point to your 3 checked-out PR repos before exporting.
-3. **Stale `flare` binary or `invalid tagged JSON tool call` crashes**: Build `flare` with `cargo build --release --manifest-path flare-cli/Cargo.toml` (not `flare/Cargo.toml`, which builds only `libflare.rlib`). Use `NVIDIA/hyperflare-inference @ 60f01cb2` or newer (older binaries cannot load `#849` pool-compacted cores), and include [NVIDIA/hyperflare-inference#923](https://github.com/NVIDIA/hyperflare-inference/pull/923) for long-context agentic tool-calling resilience + `strict: true` tool schema support.
+3. **Stale `flare` binary or `invalid tagged JSON tool call` crashes**: Build `flare` with `cargo build --release --manifest-path flare-cli/Cargo.toml` (not `flare/Cargo.toml`, which builds only `libflare.rlib`). Use `NVIDIA/hyperflare-inference` `v0.7.4` (`1204b6d1`) or newer, and include [NVIDIA/hyperflare-inference#923](https://github.com/NVIDIA/hyperflare-inference/pull/923) for long-context agentic tool-calling resilience + `strict: true` tool schema support.
 4. **Setting `B12X_PCIE_DMA_FP8=ring` at serve time**: Has no effect at serve time — it **must** be set during `ignition export`.
 5. **Passing `--draft-head-quantization mxfp8`**: Unnecessary on Ergo — omitting it shares the already-resident BF16 `weights.head` (`+264 MiB/GPU` saved, exact BF16 draft logits, faster C=16 draft).
 6. **`Too many open files (os error 24)` at end of export**: Raise `ulimit -n 1048576` (`>= 65536`) and `memlock=unlimited` before running `ignition export`.

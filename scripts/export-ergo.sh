@@ -13,7 +13,7 @@
 #   SCALE_COMPRESSION=csf                       (csf | native)
 #   WITH_DSPARK=1                               (1 = include Ergo-dspark; 0 = --no-mtp)
 #   MTP_ONLY=1                                  (1 = MTP-only default; 0 = --include-no-mtp)
-#   MAX_CONCURRENCY=16
+#   MAX_CONCURRENCY=32
 #   PREFILL_CHUNK_SIZE=8192
 #   AUTOTUNE_EFFORT=default                     (default | audit | off)
 #   LOCK_GPU_CLOCKS=1
@@ -35,7 +35,7 @@ MTP_ONLY="${MTP_ONLY:-1}"
 DRAFT_BODY_QUANT="${DRAFT_BODY_QUANT:-mxfp8}"
 DRAFT_HEAD_QUANT="${DRAFT_HEAD_QUANT:-}"        # empty = share exact BF16 weights.head (+264 MiB/GPU, faster C=16)
 MARKOV_HEAD_QUANT="${MARKOV_HEAD_QUANT:-fp8}"
-MAX_CONCURRENCY="${MAX_CONCURRENCY:-16}"
+MAX_CONCURRENCY="${MAX_CONCURRENCY:-32}"
 PREFILL_CHUNK_SIZE="${PREFILL_CHUNK_SIZE:-8192}"
 AUTOTUNE_EFFORT="${AUTOTUNE_EFFORT:-default}"
 LOCK_GPU_CLOCKS="${LOCK_GPU_CLOCKS:-1}"
